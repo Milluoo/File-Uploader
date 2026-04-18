@@ -2,7 +2,12 @@ import { Telegraf, Markup } from "telegraf";
 import { db } from "@workspace/db";
 import { predictionsTable, wingoResultsCache } from "@workspace/db";
 import { desc, eq, and, sql } from "drizzle-orm";
-import { generatePrediction, buildRecentResults } from "./predictor.js";
+import {
+  predictLevel1,
+  predictLevel2,
+  predictLevel3,
+  buildRecentResults,
+} from "./predictor.js";
 import {
   getWingoResult,
   getColorFrequency,
@@ -12,13 +17,16 @@ import {
   WingoColor,
 } from "./wingo.js";
 import { logger } from "../lib/logger.js";
+import crypto from "crypto";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 if (!token) throw new Error("TELEGRAM_BOT_TOKEN is not set");
 
 export const bot = new Telegraf(token);
 
-async function getRecentNumbers(limit = 30): Promise<number[]> {
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+async function getRecentNumbers(limit = 40): Promise<number[]> {
   const rows = await db
     .select({ number: wingoResultsCache.number })
     .from(wingoResultsCache)
@@ -40,6 +48,69 @@ async function saveToCache(number: number) {
     .onConflictDoNothing();
 }
 
+async function getUserState(userId: number): Promise<{
+  nextLevel: number;
+  cycleId: string;
+  lastPred: typeof predictionsTable.$inferSelect | null;
+  cycleHistory: typeof predictionsTable.$inferSelect[];
+}> {
+  // Get last 3 predictions for this user (one full cycle)
+  const recent = await db
+    .select()
+    .from(predictionsTable)
+    .where(eq(predictionsTable.telegramUserId, userId))
+    .orderBy(desc(predictionsTable.createdAt))
+    .limit(3);
+
+  if (recent.length === 0) {
+    return {
+      nextLevel: 1,
+      cycleId: crypto.randomUUID(),
+      lastPred: null,
+      cycleHistory: [],
+    };
+  }
+
+  const lastPred = recent[0]!;
+
+  // If last prediction has no result yet — user hasn't submitted result
+  if (lastPred.won === null) {
+    return {
+      nextLevel: lastPred.level,
+      cycleId: lastPred.cycleId,
+      lastPred,
+      cycleHistory: recent.filter((r) => r.cycleId === lastPred.cycleId),
+    };
+  }
+
+  // If last prediction WON → start fresh Level 1
+  if (lastPred.won === true) {
+    return {
+      nextLevel: 1,
+      cycleId: crypto.randomUUID(),
+      lastPred,
+      cycleHistory: [],
+    };
+  }
+
+  // Last prediction LOST
+  const nextLevel = lastPred.level >= 3 ? 1 : lastPred.level + 1;
+  const cycleId =
+    nextLevel === 1 ? crypto.randomUUID() : lastPred.cycleId;
+
+  const cycleHistory = recent.filter((r) => r.cycleId === lastPred.cycleId);
+
+  return { nextLevel, cycleId, lastPred, cycleHistory };
+}
+
+function mainMenuKeyboard() {
+  return Markup.keyboard([
+    ["🔮 Predict", "✅ Enter Result"],
+    ["📊 Stats", "🕐 Recent"],
+    ["📈 Analysis"],
+  ]).resize();
+}
+
 function numberKeyboard() {
   return Markup.inlineKeyboard([
     [
@@ -59,134 +130,56 @@ function numberKeyboard() {
   ]);
 }
 
-function mainMenuKeyboard() {
-  return Markup.keyboard([
-    ["🔮 Predict", "✅ Enter Result"],
-    ["📊 Stats", "🕐 Recent"],
-    ["📈 Analysis"],
-  ]).resize();
+function levelBadge(level: number): string {
+  if (level === 1) return "1️⃣ Level 1";
+  if (level === 2) return "2️⃣ Level 2";
+  return "3️⃣ Level 3";
 }
 
-async function handleResultNumber(
-  userId: number,
-  actualNum: number,
-  replyFn: (msg: string, extra?: any) => Promise<any>
-) {
-  const actualResult = getWingoResult(actualNum);
-
-  await saveToCache(actualNum);
-
-  const lastPred = await db
-    .select()
-    .from(predictionsTable)
-    .where(
-      and(
-        eq(predictionsTable.telegramUserId, userId),
-        sql`${predictionsTable.actualNumber} IS NULL`
-      )
-    )
-    .orderBy(desc(predictionsTable.createdAt))
-    .limit(1);
-
-  if (lastPred.length === 0) {
-    await replyFn(
-      `✅ *Result recorded:* ${actualNum} — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
-        `_No pending prediction found. Use_ 🔮 *Predict* _first!_`,
-      { parse_mode: "Markdown", ...mainMenuKeyboard() }
-    );
-    return;
-  }
-
-  const pred = lastPred[0]!;
-  const wonLevel1 = checkColorWin(pred.pred1Color as WingoColor, actualResult);
-  const wonLevel2 = checkColorWin(pred.pred2Color as WingoColor, actualResult);
-  const wonLevel3 = checkColorWin(pred.pred3Color as WingoColor, actualResult);
-  const anyWon = wonLevel1 || wonLevel2 || wonLevel3;
-
-  const wonLevel1Num = pred.pred1Number === actualNum;
-  const wonLevel2Num = pred.pred2Number === actualNum;
-  const wonLevel3Num = pred.pred3Number === actualNum;
-
-  await db
-    .update(predictionsTable)
-    .set({
-      actualNumber: actualNum,
-      actualColor: actualResult.color,
-      actualSize: actualResult.size,
-      wonLevel1,
-      wonLevel2,
-      wonLevel3,
-      anyWon,
-      period: Date.now().toString(),
-    })
-    .where(eq(predictionsTable.id, pred.id));
-
-  const colorWon = anyWon;
-  const banner = colorWon ? "🏆 *ALL 3 LEVELS WIN!*" : "❌ *LOSS — Color missed*";
-
-  const numHit1 = wonLevel1Num ? " 🎯 *EXACT!*" : "";
-  const numHit2 = wonLevel2Num ? " 🎯 *EXACT!*" : "";
-  const numHit3 = wonLevel3Num ? " 🎯 *EXACT!*" : "";
-
-  const colorIcon = colorWon ? "✅" : "❌";
-  const predColor = pred.pred1Color as WingoColor;
-
-  let msg =
-    `${banner}\n` +
-    `━━━━━━━━━━━━━━━━━━\n\n` +
-    `🎲 *Actual Result:* \`${actualNum}\` — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
-    `*Predicted Color:* ${colorEmoji(predColor)} *${predColor}* — ${colorIcon} ${colorWon ? "CORRECT!" : "WRONG"}\n\n` +
-    `*Number Check:*\n` +
-    `🥇 Level 1: #${pred.pred1Number}${numHit1}\n` +
-    `🥈 Level 2: #${pred.pred2Number}${numHit2}\n` +
-    `🥉 Level 3: #${pred.pred3Number}${numHit3}\n\n`;
-
-  if (colorWon) {
-    const exactHit = wonLevel1Num || wonLevel2Num || wonLevel3Num;
-    if (exactHit) {
-      msg += `🎯 *EXACT NUMBER HIT! Maximum win!*\n\n`;
-    } else {
-      msg += `🎉 *Color matched — all 3 levels win!*\n\n`;
-    }
-  } else {
-    msg += `📊 _Result recorded. History updated for better next prediction._\n\n`;
-  }
-
-  msg += `_Tap_ 🔮 *Predict* _for the next round._`;
-
-  await replyFn(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
+function levelWarning(level: number): string {
+  if (level === 1) return "";
+  if (level === 2) return "\n⚠️ _Level 1 lost — recovery prediction_";
+  return "\n🚨 _Level 1 & 2 lost — final level prediction_";
 }
+
+// ── Bot Commands ────────────────────────────────────────────────────────────
 
 bot.start((ctx) => {
   const name = ctx.from.first_name ?? "there";
   ctx.reply(
     `👋 Welcome, *${name}*!\n\n` +
-      `I'm your *Wingo 3-Level Color Predictor* 🎯\n\n` +
-      `I analyze past results and give you *3 color predictions* per round — if any level matches the result, that level *wins!*\n\n` +
+      `I'm your *Wingo 3-Level Predictor* 🎯\n\n` +
+      `I use pattern analysis to give you predictions across *3 levels*. ` +
+      `Each level is smarter than the last:\n\n` +
+      `🔹 *Level 1* — Primary prediction\n` +
+      `🔹 *Level 2* — Recovery prediction (if Level 1 loses)\n` +
+      `🔹 *Level 3* — Final prediction (if Level 2 also loses)\n\n` +
+      `The algorithm adjusts after every loss to pick the most likely color for the next round.\n\n` +
       `*How to use:*\n` +
-      `1️⃣ Tap 🔮 *Predict* before each round\n` +
-      `2️⃣ After the round, tap ✅ *Enter Result* and select the number (0–9)\n` +
-      `3️⃣ I'll *automatically detect win/loss* on all 3 levels\n\n` +
-      `_The more results you enter, the smarter my predictions get!_`,
+      `1️⃣ Tap 🔮 *Predict* before each Wingo round\n` +
+      `2️⃣ After the result, tap ✅ *Enter Result* and pick the number (0–9)\n` +
+      `3️⃣ The bot detects win/loss and tells you the next level\n\n` +
+      `_The more results you enter, the smarter predictions get!_`,
     { parse_mode: "Markdown", ...mainMenuKeyboard() }
   );
 });
 
 bot.help((ctx) => {
   ctx.reply(
-    `*🤖 Wingo Predictor — Help*\n\n` +
-      `🔮 *Predict* — Generate a 3-level color prediction\n` +
-      `✅ *Enter Result* — Tap number buttons (0–9) to submit Wingo result\n` +
-      `📊 *Stats* — Your win rates per level\n` +
-      `🕐 *Recent* — Last 10 predictions & outcomes\n` +
+    `*🤖 Wingo 3-Level Predictor — Help*\n\n` +
+      `🔮 *Predict* — Get a prediction for the current level\n` +
+      `✅ *Enter Result* — Submit Wingo result (tap 0–9 buttons)\n` +
+      `📊 *Stats* — Your win rates and streak info\n` +
+      `🕐 *Recent* — Last 10 predictions with results\n` +
       `📈 *Analysis* — Pattern analysis of recent results\n\n` +
-      `*Color Rules (Wingo):*\n` +
-      `🔴 Red = 2, 4, 6, 8\n` +
-      `🟢 Green = 1, 3, 7, 9\n` +
-      `🟣 Violet = 0 (Red+Violet), 5 (Green+Violet)\n\n` +
-      `*3-Level Win:*\n` +
-      `If *any* level's color matches → that level WINS!\n` +
-      `Violet bets (0 or 5) win for both Red and Green predictions!`,
+      `*3-Level Cycle:*\n` +
+      `✅ Win at any level → reset to Level 1\n` +
+      `❌ Lose Level 1 → go to Level 2\n` +
+      `❌ Lose Level 2 → go to Level 3\n` +
+      `❌ Lose Level 3 → reset to Level 1\n\n` +
+      `*Color Rules:*\n` +
+      `🔴 Red: 2, 4, 6, 8 | 🟢 Green: 1, 3, 7, 9\n` +
+      `🟣 Violet: 0 (Red+Violet), 5 (Green+Violet)`,
     { parse_mode: "Markdown", ...mainMenuKeyboard() }
   );
 });
@@ -196,43 +189,43 @@ bot.hears("🔮 Predict", async (ctx) => {
   const username = ctx.from.username ?? ctx.from.first_name ?? "User";
 
   try {
-    const recentNumbers = await getRecentNumbers(30);
+    const { nextLevel, cycleId, cycleHistory } = await getUserState(userId);
+    const recentNumbers = await getRecentNumbers(40);
     const recentResults = buildRecentResults(recentNumbers);
-    const prediction = generatePrediction(recentResults);
 
-    const record = await db
-      .insert(predictionsTable)
-      .values({
-        telegramUserId: userId,
-        telegramUsername: username,
-        pred1Color: prediction.level1.color,
-        pred1Number: prediction.level1.number,
-        pred2Color: prediction.level2.color,
-        pred2Number: prediction.level2.number,
-        pred3Color: prediction.level3.color,
-        pred3Number: prediction.level3.number,
-      })
-      .returning({ id: predictionsTable.id });
+    let pred;
+    if (nextLevel === 1) {
+      pred = predictLevel1(recentResults);
+    } else if (nextLevel === 2) {
+      const level1Color = cycleHistory.find((r) => r.level === 1)?.predColor as WingoColor ?? "Green";
+      pred = predictLevel2(recentResults, level1Color);
+    } else {
+      const level1Color = cycleHistory.find((r) => r.level === 1)?.predColor as WingoColor ?? "Green";
+      const level2Color = cycleHistory.find((r) => r.level === 2)?.predColor as WingoColor ?? "Red";
+      pred = predictLevel3(recentResults, level1Color, level2Color);
+    }
 
-    const predId = record[0]?.id;
+    await db.insert(predictionsTable).values({
+      telegramUserId: userId,
+      telegramUsername: username,
+      level: nextLevel,
+      cycleId,
+      predColor: pred.color,
+      predNumber: pred.number,
+    });
 
-    const trendStr = recentResults.length >= 5 ? (() => {
-      const last5 = recentResults.slice(-5).map((r) => colorEmoji(r.mixedColors[0]!));
-      return `📉 Last 5: ${last5.join(" ")}`;
-    })() : "";
+    const last5 = recentResults.slice(-5).map((r) => colorEmoji(r.mixedColors[0]!)).join(" ");
 
     const msg =
-      `🎯 *3-Level Wingo Prediction* #${predId}\n` +
+      `🎯 *${levelBadge(nextLevel)} Prediction*\n` +
       `━━━━━━━━━━━━━━━━━━\n\n` +
-      `🎨 *Predicted Color:* ${colorEmoji(prediction.color as WingoColor)} *${prediction.color}*\n\n` +
-      `🥇 *Level 1* — Number: *${prediction.level1.number}*\n` +
-      `🥈 *Level 2* — Number: *${prediction.level2.number}*\n` +
-      `🥉 *Level 3* — Number: *${prediction.level3.number}*\n\n` +
-      `✅ *All 3 levels WIN if ${colorEmoji(prediction.color as WingoColor)} ${prediction.color} appears!*\n\n` +
-      `📈 *Confidence:* ${prediction.confidence}\n` +
-      `🧠 *Strategy:* ${prediction.strategyUsed}\n` +
-      (trendStr ? `${trendStr}\n\n` : "\n") +
-      `_After the round, tap_ ✅ *Enter Result*`;
+      `🎨 *Color:* ${colorEmoji(pred.color)} *${pred.color}*\n` +
+      `🔢 *Number:* #${pred.number}\n\n` +
+      `🧠 *Strategy:* ${pred.strategy}\n` +
+      `📈 *Confidence:* ${pred.confidence}\n` +
+      `🕐 *Last 5:* ${last5 || "—"}\n` +
+      levelWarning(nextLevel) +
+      `\n\n_After the round ends, tap_ ✅ *Enter Result*`;
 
     await ctx.reply(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
   } catch (err) {
@@ -243,26 +236,97 @@ bot.hears("🔮 Predict", async (ctx) => {
 
 bot.hears("✅ Enter Result", (ctx) => {
   ctx.reply(
-    "🎲 *What was the result?*\nTap the number (0–9):",
+    "🎲 *What was the Wingo result?*\nTap the number (0–9):",
     { parse_mode: "Markdown", ...numberKeyboard() }
   );
 });
+
+async function handleResult(
+  userId: number,
+  actualNum: number,
+  replyFn: (msg: string, extra?: any) => Promise<any>
+) {
+  const actualResult = getWingoResult(actualNum);
+  await saveToCache(actualNum);
+
+  // Find the last pending prediction for this user
+  const pending = await db
+    .select()
+    .from(predictionsTable)
+    .where(
+      and(
+        eq(predictionsTable.telegramUserId, userId),
+        sql`${predictionsTable.won} IS NULL`
+      )
+    )
+    .orderBy(desc(predictionsTable.createdAt))
+    .limit(1);
+
+  if (pending.length === 0) {
+    await replyFn(
+      `✅ *Result saved:* ${actualNum} — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
+        `_No pending prediction. Tap_ 🔮 *Predict* _first!_`,
+      { parse_mode: "Markdown", ...mainMenuKeyboard() }
+    );
+    return;
+  }
+
+  const pred = pending[0]!;
+  const won = checkColorWin(pred.predColor as WingoColor, actualResult);
+  const exactNum = pred.predNumber === actualNum;
+
+  await db
+    .update(predictionsTable)
+    .set({
+      actualNumber: actualNum,
+      actualColor: actualResult.color,
+      actualSize: actualResult.size,
+      won,
+      period: Date.now().toString(),
+    })
+    .where(eq(predictionsTable.id, pred.id));
+
+  // Determine next level
+  let nextMsg = "";
+  if (won) {
+    nextMsg = `\n🔄 *Next:* Reset to 🔹 Level 1 — tap 🔮 *Predict*`;
+  } else if (pred.level < 3) {
+    nextMsg = `\n🔄 *Next:* Move to ${levelBadge(pred.level + 1)} — tap 🔮 *Predict*`;
+  } else {
+    nextMsg = `\n🔄 *Next:* Cycle reset to Level 1 — tap 🔮 *Predict*`;
+  }
+
+  const banner = won ? "🏆 *WIN!*" : "❌ *LOSS*";
+  const colorCheck = won
+    ? `✅ *${pred.predColor}* was correct!`
+    : `❌ *${pred.predColor}* was wrong. Result: *${actualResult.color}*`;
+
+  let msg =
+    `${banner} — ${levelBadge(pred.level)}\n` +
+    `━━━━━━━━━━━━━━━━━━\n\n` +
+    `🎲 *Result:* \`${actualNum}\` ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
+    `🎯 *Prediction:* ${colorEmoji(pred.predColor as WingoColor)} *${pred.predColor}* #${pred.predNumber}\n` +
+    `${colorCheck}\n`;
+
+  if (won && exactNum) {
+    msg += `🎯 *EXACT NUMBER HIT! Maximum win!*\n`;
+  }
+
+  msg += nextMsg;
+
+  await replyFn(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
+}
 
 for (let i = 0; i <= 9; i++) {
   bot.action(`num_${i}`, async (ctx) => {
     await ctx.answerCbQuery(`Result: ${i}`);
     await ctx.editMessageText(`✅ Result entered: *${i}*`, { parse_mode: "Markdown" });
-    await handleResultNumber(
-      ctx.from.id,
-      i,
-      (msg, extra) => ctx.reply(msg, extra)
-    );
+    await handleResult(ctx.from.id, i, (msg, extra) => ctx.reply(msg, extra));
   });
 }
 
 bot.hears("📊 Stats", async (ctx) => {
   const userId = ctx.from.id;
-
   try {
     const rows = await db
       .select()
@@ -270,59 +334,61 @@ bot.hears("📊 Stats", async (ctx) => {
       .where(
         and(
           eq(predictionsTable.telegramUserId, userId),
-          sql`${predictionsTable.actualNumber} IS NOT NULL`
+          sql`${predictionsTable.won} IS NOT NULL`
         )
       );
 
     if (rows.length === 0) {
       return ctx.reply(
-        "📊 No completed predictions yet.\nTap 🔮 *Predict* then ✅ *Enter Result* to start!",
+        "📊 No completed predictions yet.\nTap 🔮 *Predict* then ✅ *Enter Result* to start tracking!",
         { parse_mode: "Markdown", ...mainMenuKeyboard() }
       );
     }
 
     const total = rows.length;
-    const anyWins = rows.filter((r) => r.anyWon).length;
-    const lvl1Wins = rows.filter((r) => r.wonLevel1).length;
-    const lvl2Wins = rows.filter((r) => r.wonLevel2).length;
-    const lvl3Wins = rows.filter((r) => r.wonLevel3).length;
+    const wins = rows.filter((r) => r.won).length;
+    const losses = total - wins;
     const pct = (n: number) => ((n / total) * 100).toFixed(1);
 
-    const streak = (() => {
-      const sorted = [...rows].sort(
-        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-      );
-      let currentStreak = 0;
-      let maxStreak = 0;
-      for (const r of sorted) {
-        if (r.anyWon) {
-          currentStreak++;
-          if (currentStreak > maxStreak) maxStreak = currentStreak;
-        } else {
-          currentStreak = 0;
-        }
-      }
-      return { current: currentStreak, max: maxStreak };
-    })();
+    const lvl1 = rows.filter((r) => r.level === 1);
+    const lvl2 = rows.filter((r) => r.level === 2);
+    const lvl3 = rows.filter((r) => r.level === 3);
+    const lvl1Wins = lvl1.filter((r) => r.won).length;
+    const lvl2Wins = lvl2.filter((r) => r.won).length;
+    const lvl3Wins = lvl3.filter((r) => r.won).length;
 
-    const last10 = rows.slice(-10);
-    const recentBar = last10
-      .map((r) => (r.anyWon ? "✅" : "❌"))
-      .join("");
+    // Streak
+    const sorted = [...rows].sort(
+      (a, b) =>
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
+    let curStreak = 0;
+    let maxStreak = 0;
+    let curType: "win" | "loss" | null = null;
+    for (const r of sorted) {
+      const type = r.won ? "win" : "loss";
+      if (type === curType) {
+        curStreak++;
+        if (type === "win" && curStreak > maxStreak) maxStreak = curStreak;
+      } else {
+        curStreak = 1;
+        curType = type;
+      }
+    }
+
+    const last10 = rows.slice(-10).map((r) => (r.won ? "✅" : "❌")).join("");
 
     await ctx.reply(
-      `📊 *Your Prediction Stats*\n` +
+      `📊 *Your Stats*\n` +
         `━━━━━━━━━━━━━━━━━━\n\n` +
-        `📋 *Total:* ${total} predictions\n` +
-        `🏆 *Won:* ${anyWins} / ${total} *(${pct(anyWins)}%)*\n` +
-        `❌ *Lost:* ${total - anyWins} / ${total} (${(100 - parseFloat(pct(anyWins))).toFixed(1)}%)\n\n` +
-        `*Per Level Win Rate:*\n` +
-        `🥇 Level 1: ${lvl1Wins}/${total} (${pct(lvl1Wins)}%)\n` +
-        `🥈 Level 2: ${lvl2Wins}/${total} (${pct(lvl2Wins)}%)\n` +
-        `🥉 Level 3: ${lvl3Wins}/${total} (${pct(lvl3Wins)}%)\n\n` +
-        `🔥 *Best Win Streak:* ${streak.max}\n` +
-        `📈 *Current Streak:* ${streak.current} wins in a row\n\n` +
-        `🕐 *Last ${last10.length} results:*\n${recentBar}`,
+        `📋 Total: *${total}*  ✅ Win: *${wins}*  ❌ Loss: *${losses}*\n` +
+        `🏆 Overall Win Rate: *${pct(wins)}%*\n\n` +
+        `*Per Level:*\n` +
+        `1️⃣ Level 1: ${lvl1Wins}/${lvl1.length} wins (${lvl1.length > 0 ? ((lvl1Wins / lvl1.length) * 100).toFixed(1) : 0}%)\n` +
+        `2️⃣ Level 2: ${lvl2Wins}/${lvl2.length} wins (${lvl2.length > 0 ? ((lvl2Wins / lvl2.length) * 100).toFixed(1) : 0}%)\n` +
+        `3️⃣ Level 3: ${lvl3Wins}/${lvl3.length} wins (${lvl3.length > 0 ? ((lvl3Wins / lvl3.length) * 100).toFixed(1) : 0}%)\n\n` +
+        `🔥 Best Win Streak: *${maxStreak}*\n` +
+        `📈 Last 10: ${last10}`,
       { parse_mode: "Markdown", ...mainMenuKeyboard() }
     );
   } catch (err) {
@@ -333,7 +399,6 @@ bot.hears("📊 Stats", async (ctx) => {
 
 bot.hears("🕐 Recent", async (ctx) => {
   const userId = ctx.from.id;
-
   try {
     const rows = await db
       .select()
@@ -352,26 +417,22 @@ bot.hears("🕐 Recent", async (ctx) => {
     let msg = `🕐 *Last ${rows.length} Predictions*\n━━━━━━━━━━━━━━━━━━\n\n`;
 
     for (const r of rows) {
-      const hasResult = r.actualNumber !== null;
-      const status = !hasResult ? "⏳" : r.anyWon ? "✅ WIN" : "❌ LOSS";
-      const lvl1 = hasResult ? (r.wonLevel1 ? "✅" : "❌") : "·";
-      const lvl2 = hasResult ? (r.wonLevel2 ? "✅" : "❌") : "·";
-      const lvl3 = hasResult ? (r.wonLevel3 ? "✅" : "❌") : "·";
+      const hasResult = r.won !== null;
+      const status = !hasResult ? "⏳" : r.won ? "✅ WIN" : "❌ LOSS";
+      const lvlLabel = levelBadge(r.level);
 
-      msg += `*#${r.id}* ${status}\n`;
-      msg +=
-        `  ${colorEmoji(r.pred1Color as WingoColor)} *${r.pred1Color}* → #${r.pred1Number} #${r.pred2Number} #${r.pred3Number}\n` +
-        `  Levels: ${lvl1}${lvl2}${lvl3}\n`;
+      msg += `${lvlLabel} — ${status}\n`;
+      msg += `  🎨 ${colorEmoji(r.predColor as WingoColor)} *${r.predColor}* #${r.predNumber}`;
 
       if (hasResult) {
-        msg += `  🎲 Actual: *${r.actualNumber}* ${colorEmoji(r.actualColor as WingoColor)}*${r.actualColor}*\n`;
+        msg += ` → 🎲 ${r.actualNumber} ${colorEmoji(r.actualColor as WingoColor)}${r.actualColor}`;
       }
-      msg += "\n";
+      msg += "\n\n";
     }
 
     await ctx.reply(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
   } catch (err) {
-    logger.error({ err }, "Error fetching recent predictions");
+    logger.error({ err }, "Error fetching recent.");
     ctx.reply("❌ Error fetching recent predictions.");
   }
 });
@@ -382,7 +443,7 @@ bot.hears("📈 Analysis", async (ctx) => {
 
     if (recentNumbers.length < 5) {
       return ctx.reply(
-        "📈 Not enough data yet.\nEnter at least 5 results to see analysis!",
+        "📈 Not enough data yet. Enter at least 5 results first!",
         { parse_mode: "Markdown", ...mainMenuKeyboard() }
       );
     }
@@ -392,16 +453,13 @@ bot.hears("📈 Analysis", async (ctx) => {
     const total = recentResults.length;
     const pct = (n: number) => ((n / total) * 100).toFixed(1);
 
-    const last10nums = recentNumbers.slice(-10);
-    const last10colors = last10nums
+    const last10 = recentNumbers
+      .slice(-10)
       .map((n) => {
         const r = getWingoResult(n);
         return `${colorEmoji(r.mixedColors[0]!)}${n}`;
       })
       .join(" ");
-
-    const bigCount = recentResults.filter((r) => r.size === "Big").length;
-    const smallCount = recentResults.filter((r) => r.size === "Small").length;
 
     const streak = (() => {
       const last = recentResults[recentResults.length - 1]!;
@@ -414,60 +472,49 @@ bot.hears("📈 Analysis", async (ctx) => {
       return { color: sc, len };
     })();
 
-    const evenCount = recentNumbers.filter((n) => n % 2 === 0).length;
-    const oddCount = recentNumbers.filter((n) => n % 2 !== 0).length;
-
-    const prediction = generatePrediction(recentResults);
+    const bigCnt = recentResults.filter((r) => r.size === "Big").length;
+    const smallCnt = total - bigCnt;
+    const pred1 = predictLevel1(recentResults);
 
     await ctx.reply(
-      `📈 *Wingo Result Analysis* (last ${total} rounds)\n` +
+      `📈 *Pattern Analysis* (last ${total} rounds)\n` +
         `━━━━━━━━━━━━━━━━━━\n\n` +
-        `*🎨 Color Frequency:*\n` +
+        `🎨 *Color Frequency:*\n` +
         `🔴 Red: ${freq.Red} (${pct(freq.Red)}%)\n` +
         `🟢 Green: ${freq.Green} (${pct(freq.Green)}%)\n` +
         `🟣 Violet: ${freq.Violet} (${pct(freq.Violet)}%)\n\n` +
-        `*📏 Size Frequency:*\n` +
-        `🔼 Big (5–9): ${bigCount} (${pct(bigCount)}%)\n` +
-        `🔽 Small (0–4): ${smallCount} (${pct(smallCount)}%)\n\n` +
-        `*🔢 Even/Odd:*\n` +
-        `Even: ${evenCount}  |  Odd: ${oddCount}\n\n` +
-        `*🔥 Current Streak:* ${streak.len}x ${colorEmoji(streak.color as WingoColor)} ${streak.color}\n\n` +
-        `*🕐 Last 10 Results:*\n${last10colors}\n\n` +
-        `*🧠 Next Prediction:*\n` +
-        `🎨 Color: ${colorEmoji(prediction.color as WingoColor)} *${prediction.color}*\n` +
-        `🥇 Level 1 → #${prediction.level1.number}\n` +
-        `🥈 Level 2 → #${prediction.level2.number}\n` +
-        `🥉 Level 3 → #${prediction.level3.number}\n` +
-        `✅ All 3 WIN if ${prediction.color} appears!\n` +
-        `Strategy: _${prediction.strategyUsed}_`,
+        `📏 *Big / Small:*\n` +
+        `🔼 Big (5–9): ${bigCnt} | 🔽 Small (0–4): ${smallCnt}\n\n` +
+        `🔥 *Current Streak:* ${streak.len}× ${colorEmoji(streak.color as WingoColor)} ${streak.color}\n\n` +
+        `🕐 *Last 10:*\n${last10}\n\n` +
+        `🧠 *Level 1 Prediction:*\n` +
+        `${colorEmoji(pred1.color)} *${pred1.color}* #${pred1.number}\n` +
+        `_${pred1.strategy}_`,
       { parse_mode: "Markdown", ...mainMenuKeyboard() }
     );
   } catch (err) {
-    logger.error({ err }, "Error generating analysis");
+    logger.error({ err }, "Error in analysis");
     ctx.reply("❌ Error generating analysis.");
   }
 });
 
-bot.command("predict", (ctx) => ctx.reply("Tap 🔮 Predict from the menu!", mainMenuKeyboard()));
-bot.command("stats", (ctx) => ctx.reply("Tap 📊 Stats from the menu!", mainMenuKeyboard()));
-bot.command("recent", (ctx) => ctx.reply("Tap 🕐 Recent from the menu!", mainMenuKeyboard()));
 bot.command("result", async (ctx) => {
   const args = ctx.message.text.split(" ").slice(1);
   const numStr = args[0];
   if (!numStr || isNaN(parseInt(numStr))) {
-    return ctx.reply("🎲 *What was the result?*\nTap a number:", { parse_mode: "Markdown", ...numberKeyboard() });
+    return ctx.reply("🎲 *Enter the result number:*", {
+      parse_mode: "Markdown",
+      ...numberKeyboard(),
+    });
   }
   const num = parseInt(numStr);
   if (num < 0 || num > 9) return ctx.reply("❌ Number must be 0–9");
-  await handleResultNumber(ctx.from.id, num, (msg, extra) => ctx.reply(msg, extra));
+  await handleResult(ctx.from.id, num, (msg, extra) => ctx.reply(msg, extra));
 });
 
-bot.on("text", (ctx) => {
-  ctx.reply(
-    "Use the menu buttons below 👇",
-    mainMenuKeyboard()
-  );
-});
+bot.on("text", (ctx) =>
+  ctx.reply("Use the menu buttons below 👇", mainMenuKeyboard())
+);
 
 export async function startBot() {
   try {
