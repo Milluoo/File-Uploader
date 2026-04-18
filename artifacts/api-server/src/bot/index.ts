@@ -121,33 +121,35 @@ async function handleResultNumber(
     })
     .where(eq(predictionsTable.id, pred.id));
 
-  const banner = anyWon ? "🏆 *WIN DETECTED!*" : "❌ *LOSS DETECTED*";
+  const colorWon = anyWon;
+  const banner = colorWon ? "🏆 *ALL 3 LEVELS WIN!*" : "❌ *LOSS — Color missed*";
 
-  const l1Icon = wonLevel1 ? "✅" : "❌";
-  const l2Icon = wonLevel2 ? "✅" : "❌";
-  const l3Icon = wonLevel3 ? "✅" : "❌";
-  const numHit1 = wonLevel1Num ? " 🎯 *EXACT NUMBER!*" : "";
-  const numHit2 = wonLevel2Num ? " 🎯 *EXACT NUMBER!*" : "";
-  const numHit3 = wonLevel3Num ? " 🎯 *EXACT NUMBER!*" : "";
+  const numHit1 = wonLevel1Num ? " 🎯 *EXACT!*" : "";
+  const numHit2 = wonLevel2Num ? " 🎯 *EXACT!*" : "";
+  const numHit3 = wonLevel3Num ? " 🎯 *EXACT!*" : "";
 
-  const winningLevels: string[] = [];
-  if (wonLevel1) winningLevels.push("Level 1");
-  if (wonLevel2) winningLevels.push("Level 2");
-  if (wonLevel3) winningLevels.push("Level 3");
+  const colorIcon = colorWon ? "✅" : "❌";
+  const predColor = pred.pred1Color as WingoColor;
 
   let msg =
     `${banner}\n` +
     `━━━━━━━━━━━━━━━━━━\n\n` +
     `🎲 *Actual Result:* \`${actualNum}\` — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
-    `*Prediction Check:*\n` +
-    `${l1Icon} Level 1: ${colorEmoji(pred.pred1Color as WingoColor)} *${pred.pred1Color}* #${pred.pred1Number}${numHit1}\n` +
-    `${l2Icon} Level 2: ${colorEmoji(pred.pred2Color as WingoColor)} *${pred.pred2Color}* #${pred.pred2Number}${numHit2}\n` +
-    `${l3Icon} Level 3: ${colorEmoji(pred.pred3Color as WingoColor)} *${pred.pred3Color}* #${pred.pred3Number}${numHit3}\n\n`;
+    `*Predicted Color:* ${colorEmoji(predColor)} *${predColor}* — ${colorIcon} ${colorWon ? "CORRECT!" : "WRONG"}\n\n` +
+    `*Number Check:*\n` +
+    `🥇 Level 1: #${pred.pred1Number}${numHit1}\n` +
+    `🥈 Level 2: #${pred.pred2Number}${numHit2}\n` +
+    `🥉 Level 3: #${pred.pred3Number}${numHit3}\n\n`;
 
-  if (anyWon) {
-    msg += `🎉 *Won on:* ${winningLevels.join(", ")}\n\n`;
+  if (colorWon) {
+    const exactHit = wonLevel1Num || wonLevel2Num || wonLevel3Num;
+    if (exactHit) {
+      msg += `🎯 *EXACT NUMBER HIT! Maximum win!*\n\n`;
+    } else {
+      msg += `🎉 *Color matched — all 3 levels win!*\n\n`;
+    }
   } else {
-    msg += `📊 _Better luck next round! History updated._\n\n`;
+    msg += `📊 _Result recorded. History updated for better next prediction._\n\n`;
   }
 
   msg += `_Tap_ 🔮 *Predict* _for the next round._`;
@@ -222,9 +224,11 @@ bot.hears("🔮 Predict", async (ctx) => {
     const msg =
       `🎯 *3-Level Wingo Prediction* #${predId}\n` +
       `━━━━━━━━━━━━━━━━━━\n\n` +
-      `🥇 *Level 1* — ${colorEmoji(prediction.level1.color as WingoColor)} *${prediction.level1.color}* | Number: *${prediction.level1.number}*\n` +
-      `🥈 *Level 2* — ${colorEmoji(prediction.level2.color as WingoColor)} *${prediction.level2.color}* | Number: *${prediction.level2.number}*\n` +
-      `🥉 *Level 3* — ${colorEmoji(prediction.level3.color as WingoColor)} *${prediction.level3.color}* | Number: *${prediction.level3.number}*\n\n` +
+      `🎨 *Predicted Color:* ${colorEmoji(prediction.color as WingoColor)} *${prediction.color}*\n\n` +
+      `🥇 *Level 1* — Number: *${prediction.level1.number}*\n` +
+      `🥈 *Level 2* — Number: *${prediction.level2.number}*\n` +
+      `🥉 *Level 3* — Number: *${prediction.level3.number}*\n\n` +
+      `✅ *All 3 levels WIN if ${colorEmoji(prediction.color as WingoColor)} ${prediction.color} appears!*\n\n` +
       `📈 *Confidence:* ${prediction.confidence}\n` +
       `🧠 *Strategy:* ${prediction.strategyUsed}\n` +
       (trendStr ? `${trendStr}\n\n` : "\n") +
@@ -356,9 +360,8 @@ bot.hears("🕐 Recent", async (ctx) => {
 
       msg += `*#${r.id}* ${status}\n`;
       msg +=
-        `  ${lvl1}L1:${colorEmoji(r.pred1Color as WingoColor)}${r.pred1Color[0]}·${r.pred1Number}  ` +
-        `${lvl2}L2:${colorEmoji(r.pred2Color as WingoColor)}${r.pred2Color[0]}·${r.pred2Number}  ` +
-        `${lvl3}L3:${colorEmoji(r.pred3Color as WingoColor)}${r.pred3Color[0]}·${r.pred3Number}\n`;
+        `  ${colorEmoji(r.pred1Color as WingoColor)} *${r.pred1Color}* → #${r.pred1Number} #${r.pred2Number} #${r.pred3Number}\n` +
+        `  Levels: ${lvl1}${lvl2}${lvl3}\n`;
 
       if (hasResult) {
         msg += `  🎲 Actual: *${r.actualNumber}* ${colorEmoji(r.actualColor as WingoColor)}*${r.actualColor}*\n`;
@@ -431,9 +434,11 @@ bot.hears("📈 Analysis", async (ctx) => {
         `*🔥 Current Streak:* ${streak.len}x ${colorEmoji(streak.color as WingoColor)} ${streak.color}\n\n` +
         `*🕐 Last 10 Results:*\n${last10colors}\n\n` +
         `*🧠 Next Prediction:*\n` +
-        `🥇 ${colorEmoji(prediction.level1.color as WingoColor)} ${prediction.level1.color} #${prediction.level1.number}\n` +
-        `🥈 ${colorEmoji(prediction.level2.color as WingoColor)} ${prediction.level2.color} #${prediction.level2.number}\n` +
-        `🥉 ${colorEmoji(prediction.level3.color as WingoColor)} ${prediction.level3.color} #${prediction.level3.number}\n` +
+        `🎨 Color: ${colorEmoji(prediction.color as WingoColor)} *${prediction.color}*\n` +
+        `🥇 Level 1 → #${prediction.level1.number}\n` +
+        `🥈 Level 2 → #${prediction.level2.number}\n` +
+        `🥉 Level 3 → #${prediction.level3.number}\n` +
+        `✅ All 3 WIN if ${prediction.color} appears!\n` +
         `Strategy: _${prediction.strategyUsed}_`,
       { parse_mode: "Markdown", ...mainMenuKeyboard() }
     );
