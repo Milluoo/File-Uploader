@@ -197,12 +197,13 @@ bot.hears("🔮 Predict", async (ctx) => {
     if (nextLevel === 1) {
       pred = predictLevel1(recentResults);
     } else if (nextLevel === 2) {
-      const level1Color = cycleHistory.find((r) => r.level === 1)?.predColor as WingoColor ?? "Green";
-      pred = predictLevel2(recentResults, level1Color);
+      // Pass the ACTUAL color that appeared when Level 1 lost (not the predicted color)
+      const level1ActualColor = cycleHistory.find((r) => r.level === 1)?.actualColor as WingoColor ?? "Green";
+      pred = predictLevel2(recentResults, level1ActualColor);
     } else {
-      const level1Color = cycleHistory.find((r) => r.level === 1)?.predColor as WingoColor ?? "Green";
-      const level2Color = cycleHistory.find((r) => r.level === 2)?.predColor as WingoColor ?? "Red";
-      pred = predictLevel3(recentResults, level1Color, level2Color);
+      // Pass the ACTUAL color that appeared when Level 2 lost
+      const level2ActualColor = cycleHistory.find((r) => r.level === 2)?.actualColor as WingoColor ?? "Red";
+      pred = predictLevel3(recentResults, level2ActualColor);
     }
 
     await db.insert(predictionsTable).values({

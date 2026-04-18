@@ -13,6 +13,8 @@ export interface SinglePrediction {
   strategy: string;
 }
 
+// ── Helpers ────────────────────────────────────────────────────────────────
+
 function getCurrentStreak(results: WingoResult[]): {
   color: WingoColor;
   length: number;
@@ -41,24 +43,6 @@ function detectAlternating(results: WingoResult[]): boolean {
   return true;
 }
 
-function freqColor(
-  results: WingoResult[],
-  mode: "least" | "most",
-  exclude?: WingoColor
-): WingoColor {
-  const freq = getColorFrequency(results);
-  let best: WingoColor = "Red";
-  let bestVal = mode === "least" ? Infinity : -Infinity;
-  for (const [c, cnt] of Object.entries(freq) as [WingoColor, number][]) {
-    if (c === "Violet" || c === exclude) continue;
-    if (mode === "least" ? cnt < bestVal : cnt > bestVal) {
-      bestVal = cnt;
-      best = c as WingoColor;
-    }
-  }
-  return best;
-}
-
 function bestNumberForColor(color: WingoColor, recentNums: number[]): number {
   const candidates = getNumbersForColor(color);
   const freq = new Map<number, number>();
@@ -69,170 +53,168 @@ function bestNumberForColor(color: WingoColor, recentNums: number[]): number {
   let leastFreq = Infinity;
   let pick = candidates[0]!;
   for (const [num, cnt] of freq.entries()) {
-    if (cnt < leastFreq) { leastFreq = cnt; pick = num; }
+    if (cnt < leastFreq) {
+      leastFreq = cnt;
+      pick = num;
+    }
   }
   return pick;
 }
 
-function analyzeColor(
-  results: WingoResult[],
-  window = 20
-): { color: WingoColor; confidence: string; strategy: string } {
-  const slice = results.slice(-window);
-  if (slice.length < 3) {
-    return { color: "Green", confidence: "Low", strategy: "No history" };
-  }
+// ── Level 1 — Primary pattern analysis ────────────────────────────────────
 
-  const freq = getColorFrequency(slice);
-  const streak = getCurrentStreak(slice);
-  const alternating = detectAlternating(slice);
-  const last = slice[slice.length - 1]!.mixedColors[0]!;
-
-  if (streak && streak.length >= 5) {
-    return {
-      color: antiColor(streak.color),
-      confidence: "Very High",
-      strategy: `${streak.length}× ${streak.color} streak — strong reversal expected`,
-    };
-  }
-  if (streak && streak.length >= 3) {
-    return {
-      color: antiColor(streak.color),
-      confidence: "High",
-      strategy: `${streak.length}× ${streak.color} in a row — reversal likely`,
-    };
-  }
-  if (alternating) {
-    return {
-      color: antiColor(last),
-      confidence: "High",
-      strategy: "RGRG alternating pattern — predicting opposite",
-    };
-  }
-  if (streak && streak.length === 2) {
-    return {
-      color: antiColor(streak.color),
-      confidence: "Medium-High",
-      strategy: `2× ${streak.color} — often reverses next`,
-    };
-  }
-
-  const redCnt = freq.Red;
-  const greenCnt = freq.Green;
-  const total = redCnt + greenCnt;
-  if (total > 0 && Math.abs(redCnt - greenCnt) / total >= 0.2) {
-    const least = redCnt < greenCnt ? "Red" : "Green";
-    return {
-      color: least,
-      confidence: "Medium",
-      strategy: `${least} is underdue (${freq[least]}/${total})`,
-    };
-  }
-
-  const recent5 = slice.slice(-5);
-  const r5freq = getColorFrequency(recent5);
-  const recent5least = r5freq.Red <= r5freq.Green ? "Red" : "Green";
-  return {
-    color: recent5least,
-    confidence: "Medium",
-    strategy: `Recent 5-round analysis — ${recent5least} appeared less`,
-  };
-}
-
-/**
- * Level 1 — Fresh prediction using primary analysis
- */
 export function predictLevel1(results: WingoResult[]): SinglePrediction {
   const recentNums = results.map((r) => r.number);
-  const { color, confidence, strategy } = analyzeColor(results, 20);
+
+  if (results.length < 3) {
+    return {
+      color: "Green",
+      number: 1,
+      confidence: "Low — no history yet",
+      strategy: "Default prediction",
+    };
+  }
+
+  const freq20 = getColorFrequency(results.slice(-20));
+  const streak = getCurrentStreak(results);
+  const alternating = detectAlternating(results);
+  const last = results[results.length - 1]!.mixedColors[0]!;
+
+  // Very strong streak (4+) → almost always reverses
+  if (streak && streak.length >= 4) {
+    const color = antiColor(streak.color);
+    return {
+      color,
+      number: bestNumberForColor(color, recentNums),
+      confidence: "Very High",
+      strategy: `${streak.length}× ${streak.color} streak — strong reversal`,
+    };
+  }
+
+  // Alternating pattern → predict opposite of last
+  if (alternating) {
+    const color = antiColor(last);
+    return {
+      color,
+      number: bestNumberForColor(color, recentNums),
+      confidence: "High",
+      strategy: "Alternating RGRG pattern — predict opposite",
+    };
+  }
+
+  // Streak of 3 → likely to reverse
+  if (streak && streak.length === 3) {
+    const color = antiColor(streak.color);
+    return {
+      color,
+      number: bestNumberForColor(color, recentNums),
+      confidence: "High",
+      strategy: `3× ${streak.color} in a row — reversal expected`,
+    };
+  }
+
+  // Streak of 2 → lean toward reversal
+  if (streak && streak.length === 2) {
+    const color = antiColor(streak.color);
+    return {
+      color,
+      number: bestNumberForColor(color, recentNums),
+      confidence: "Medium-High",
+      strategy: `2× ${streak.color} — predict reversal`,
+    };
+  }
+
+  // Frequency imbalance in last 20 → predict the underdue color
+  const redCnt = freq20.Red;
+  const greenCnt = freq20.Green;
+  if (redCnt !== greenCnt) {
+    const color: WingoColor = redCnt < greenCnt ? "Red" : "Green";
+    return {
+      color,
+      number: bestNumberForColor(color, recentNums),
+      confidence: "Medium",
+      strategy: `${color} is underdue (R:${redCnt} G:${greenCnt} in last 20)`,
+    };
+  }
+
+  // Default: predict opposite of last result
+  const color = antiColor(last);
   return {
     color,
     number: bestNumberForColor(color, recentNums),
-    confidence,
-    strategy,
+    confidence: "Medium",
+    strategy: `Predict opposite of last result (${last})`,
   };
 }
 
-/**
- * Level 2 — Level 1 lost. Use a wider window + consider switching color
- */
+// ── Level 2 — Follow the winner from Level 1 + verify with analysis ────────
+// Level 1 LOST → we know what color actually won. Predict that color.
+// Rationale: colors tend to repeat or the opposite has been tried and failed.
+
 export function predictLevel2(
   results: WingoResult[],
-  level1Color: WingoColor
+  level1ActualColor: WingoColor  // the color that appeared when Level 1 lost
 ): SinglePrediction {
   const recentNums = results.map((r) => r.number);
-  const primary = analyzeColor(results, 30);
 
-  // If primary agrees with Level 1 which already lost — try the opposite
+  // Follow the winner (the color that just appeared)
+  // but check if it's now on a streak — if so, it might reverse
+  const streak = getCurrentStreak(results);
+
   let color: WingoColor;
   let strategy: string;
 
-  const streak = getCurrentStreak(results);
-  if (streak && streak.length >= 2 && streak.color === level1Color) {
-    // Level 1 color is now on a streak — switch strongly
-    color = antiColor(level1Color);
-    strategy = `Level 1 (${level1Color}) failed & now on streak — switching to ${color}`;
-  } else if (primary.color === level1Color) {
-    // Analysis still says same color but we lost — switch for recovery
-    color = antiColor(level1Color);
-    strategy = `Recovery switch: Level 1 (${level1Color}) lost — now trying ${color}`;
+  if (streak && streak.length >= 3 && streak.color === level1ActualColor) {
+    // The winner color is now on a streak of 3+ — switch away
+    color = antiColor(level1ActualColor);
+    strategy = `${level1ActualColor} lost Level 1 & now on ${streak.length}× streak — switching to ${color}`;
   } else {
-    // Analysis says a different color than Level 1 — follow it
-    color = primary.color;
-    strategy = `${primary.strategy} (Level 2 recovery)`;
-  }
-
-  return {
-    color,
-    number: bestNumberForColor(color, recentNums),
-    confidence: "Medium-High",
-    strategy,
-  };
-}
-
-/**
- * Level 3 — Levels 1 & 2 both lost. Final attempt — pick the most "due" color
- * from a short recent window (the other color should be coming soon)
- */
-export function predictLevel3(
-  results: WingoResult[],
-  level1Color: WingoColor,
-  level2Color: WingoColor
-): SinglePrediction {
-  const recentNums = results.map((r) => r.number);
-  const recent10 = results.slice(-10);
-  const freq10 = getColorFrequency(recent10);
-
-  // Pick the color with least appearances in last 10
-  let color: WingoColor;
-  if (
-    level1Color !== "Red" &&
-    level2Color !== "Red" &&
-    freq10.Red <= freq10.Green
-  ) {
-    color = "Red";
-  } else if (
-    level1Color !== "Green" &&
-    level2Color !== "Green" &&
-    freq10.Green <= freq10.Red
-  ) {
-    color = "Green";
-  } else {
-    // Both colors tried, pick the overall least-frequent one from last 10
-    color = freq10.Red <= freq10.Green ? "Red" : "Green";
-  }
-
-  const streak = getCurrentStreak(results);
-  let strategy = `Final level — ${color} is most due (last 10: R:${freq10.Red} G:${freq10.Green})`;
-  if (streak && streak.length >= 3) {
-    color = antiColor(streak.color);
-    strategy = `Final level — strong reversal after ${streak.length}× ${streak.color}`;
+    // Follow the winner — predict what just appeared
+    color = level1ActualColor;
+    strategy = `Follow the winner: ${level1ActualColor} appeared in last round — repeat likely`;
   }
 
   return {
     color,
     number: bestNumberForColor(color, recentNums),
     confidence: "High",
+    strategy,
+  };
+}
+
+// ── Level 3 — Follow the winner from Level 2 + strongest analysis ──────────
+// Level 1 and Level 2 BOTH lost. Two rounds have passed.
+// Predict what appeared in Level 2 (follow the winner again)
+// AND verify with pattern analysis for maximum confidence.
+
+export function predictLevel3(
+  results: WingoResult[],
+  level2ActualColor: WingoColor  // the color that appeared when Level 2 lost
+): SinglePrediction {
+  const recentNums = results.map((r) => r.number);
+  const streak = getCurrentStreak(results);
+
+  let color: WingoColor;
+  let strategy: string;
+
+  if (streak && streak.length >= 4) {
+    // Strong streak after 2 consecutive losses — it must break now
+    color = antiColor(streak.color);
+    strategy = `${streak.length}× ${streak.color} streak after 2 losses — STRONG reversal signal`;
+  } else if (streak && streak.length >= 2 && streak.color === level2ActualColor) {
+    // Level 2 winner is repeating — switch away
+    color = antiColor(level2ActualColor);
+    strategy = `${level2ActualColor} repeating (${streak.length}×) — switching for Level 3`;
+  } else {
+    // Follow Level 2 winner (what appeared last round)
+    color = level2ActualColor;
+    strategy = `Follow Level 2 winner: ${level2ActualColor} — two-loss recovery`;
+  }
+
+  return {
+    color,
+    number: bestNumberForColor(color, recentNums),
+    confidence: "Very High",
     strategy,
   };
 }
