@@ -1,6 +1,10 @@
 import { Telegraf, Markup } from "telegraf";
 import { db } from "@workspace/db";
-import { predictionsTable, wingoResultsCache } from "@workspace/db";
+import {
+  predictionsTable,
+  wingoResultsCache,
+  userSettingsTable,
+} from "@workspace/db";
 import { desc, eq, and, sql } from "drizzle-orm";
 import {
   predictLevel1,
@@ -48,13 +52,67 @@ async function saveToCache(number: number) {
     .onConflictDoNothing();
 }
 
+async function getUserSettings(userId: number) {
+  const rows = await db
+    .select()
+    .from(userSettingsTable)
+    .where(eq(userSettingsTable.telegramUserId, userId))
+    .limit(1);
+  return rows[0] ?? { baseBet: 10, currency: "₹" };
+}
+
+async function saveUserSettings(
+  userId: number,
+  username: string,
+  baseBet: number,
+  currency: string
+) {
+  await db
+    .insert(userSettingsTable)
+    .values({ telegramUserId: userId, telegramUsername: username, baseBet, currency })
+    .onConflictDoUpdate({
+      target: userSettingsTable.telegramUserId,
+      set: { baseBet, currency, updatedAt: new Date() },
+    });
+}
+
+// ── Martingale Calculator ──────────────────────────────────────────────────
+// Wingo color bet pays 2x (net profit = 1x stake)
+// Level 1: bet B, profit = +B on win
+// Level 2: bet 2B to recover B loss + profit B
+// Level 3: bet 4B to recover 3B loss + profit B
+
+function martingale(baseBet: number, level: number): number {
+  return baseBet * Math.pow(2, level - 1);
+}
+
+function martingaleBlock(
+  baseBet: number,
+  currency: string,
+  currentLevel: number
+): string {
+  const b1 = martingale(baseBet, 1);
+  const b2 = martingale(baseBet, 2);
+  const b3 = martingale(baseBet, 3);
+  const totalRisk = b1 + b2 + b3;
+
+  const mark = (lvl: number) => (lvl === currentLevel ? "👉" : "  ");
+
+  return (
+    `\n💰 *Martingale Bet Plan:*\n` +
+    `${mark(1)} 1️⃣ Level 1: *${currency}${b1}*\n` +
+    `${mark(2)} 2️⃣ Level 2: *${currency}${b2}* _(if L1 loses)_\n` +
+    `${mark(3)} 3️⃣ Level 3: *${currency}${b3}* _(if L2 loses)_\n` +
+    `💡 _Max risk: ${currency}${totalRisk} | Profit at any level: ${currency}${baseBet}_`
+  );
+}
+
 async function getUserState(userId: number): Promise<{
   nextLevel: number;
   cycleId: string;
   lastPred: typeof predictionsTable.$inferSelect | null;
   cycleHistory: typeof predictionsTable.$inferSelect[];
 }> {
-  // Get last 3 predictions for this user (one full cycle)
   const recent = await db
     .select()
     .from(predictionsTable)
@@ -73,7 +131,6 @@ async function getUserState(userId: number): Promise<{
 
   const lastPred = recent[0]!;
 
-  // If last prediction has no result yet — user hasn't submitted result
   if (lastPred.won === null) {
     return {
       nextLevel: lastPred.level,
@@ -83,7 +140,6 @@ async function getUserState(userId: number): Promise<{
     };
   }
 
-  // If last prediction WON → start fresh Level 1
   if (lastPred.won === true) {
     return {
       nextLevel: 1,
@@ -93,11 +149,8 @@ async function getUserState(userId: number): Promise<{
     };
   }
 
-  // Last prediction LOST
   const nextLevel = lastPred.level >= 3 ? 1 : lastPred.level + 1;
-  const cycleId =
-    nextLevel === 1 ? crypto.randomUUID() : lastPred.cycleId;
-
+  const cycleId = nextLevel === 1 ? crypto.randomUUID() : lastPred.cycleId;
   const cycleHistory = recent.filter((r) => r.cycleId === lastPred.cycleId);
 
   return { nextLevel, cycleId, lastPred, cycleHistory };
@@ -107,7 +160,7 @@ function mainMenuKeyboard() {
   return Markup.keyboard([
     ["🔮 Predict", "✅ Enter Result"],
     ["📊 Stats", "🕐 Recent"],
-    ["📈 Analysis"],
+    ["📈 Analysis", "💰 Set Bet"],
   ]).resize();
 }
 
@@ -130,6 +183,19 @@ function numberKeyboard() {
   ]);
 }
 
+function betAmountKeyboard(currency: string) {
+  const amounts = [10, 20, 50, 100, 200, 500, 1000];
+  const rows = [];
+  for (let i = 0; i < amounts.length; i += 4) {
+    rows.push(
+      amounts.slice(i, i + 4).map((a) =>
+        Markup.button.callback(`${currency}${a}`, `bet_${a}`)
+      )
+    );
+  }
+  return Markup.inlineKeyboard(rows);
+}
+
 function levelBadge(level: number): string {
   if (level === 1) return "1️⃣ Level 1";
   if (level === 2) return "2️⃣ Level 2";
@@ -138,8 +204,8 @@ function levelBadge(level: number): string {
 
 function levelWarning(level: number): string {
   if (level === 1) return "";
-  if (level === 2) return "\n⚠️ _Level 1 lost — recovery prediction_";
-  return "\n🚨 _Level 1 & 2 lost — final level prediction_";
+  if (level === 2) return "\n⚠️ _Level 1 lost — recovery bet (2×)_";
+  return "\n🚨 _Level 1 & 2 lost — final bet (4×)_";
 }
 
 // ── Bot Commands ────────────────────────────────────────────────────────────
@@ -149,17 +215,17 @@ bot.start((ctx) => {
   ctx.reply(
     `👋 Welcome, *${name}*!\n\n` +
       `I'm your *Wingo 3-Level Predictor* 🎯\n\n` +
-      `I use pattern analysis to give you predictions across *3 levels*. ` +
-      `Each level is smarter than the last:\n\n` +
-      `🔹 *Level 1* — Primary prediction\n` +
-      `🔹 *Level 2* — Recovery prediction (if Level 1 loses)\n` +
-      `🔹 *Level 3* — Final prediction (if Level 2 also loses)\n\n` +
-      `The algorithm adjusts after every loss to pick the most likely color for the next round.\n\n` +
+      `I use pattern analysis to give you predictions across *3 levels* with a *Martingale bet plan* so you always recover losses and profit:\n\n` +
+      `1️⃣ *Level 1* — First prediction + base bet\n` +
+      `2️⃣ *Level 2* — If L1 loses, recovery bet (2×)\n` +
+      `3️⃣ *Level 3* — If L2 loses, final bet (4×)\n` +
+      `✅ *Win at any level = profit on your base bet*\n\n` +
       `*How to use:*\n` +
-      `1️⃣ Tap 🔮 *Predict* before each Wingo round\n` +
-      `2️⃣ After the result, tap ✅ *Enter Result* and pick the number (0–9)\n` +
-      `3️⃣ The bot detects win/loss and tells you the next level\n\n` +
-      `_The more results you enter, the smarter predictions get!_`,
+      `1️⃣ Tap 💰 *Set Bet* — choose your base bet amount\n` +
+      `2️⃣ Tap 🔮 *Predict* — get color + exact bet amount\n` +
+      `3️⃣ After result, tap ✅ *Enter Result* (0–9)\n` +
+      `4️⃣ Bot tells you win/loss and next bet\n\n` +
+      `_Start with_ 💰 *Set Bet* _to configure your amount!_`,
     { parse_mode: "Markdown", ...mainMenuKeyboard() }
   );
 });
@@ -167,16 +233,16 @@ bot.start((ctx) => {
 bot.help((ctx) => {
   ctx.reply(
     `*🤖 Wingo 3-Level Predictor — Help*\n\n` +
-      `🔮 *Predict* — Get a prediction for the current level\n` +
-      `✅ *Enter Result* — Submit Wingo result (tap 0–9 buttons)\n` +
-      `📊 *Stats* — Your win rates and streak info\n` +
-      `🕐 *Recent* — Last 10 predictions with results\n` +
-      `📈 *Analysis* — Pattern analysis of recent results\n\n` +
-      `*3-Level Cycle:*\n` +
-      `✅ Win at any level → reset to Level 1\n` +
-      `❌ Lose Level 1 → go to Level 2\n` +
-      `❌ Lose Level 2 → go to Level 3\n` +
-      `❌ Lose Level 3 → reset to Level 1\n\n` +
+      `🔮 *Predict* — Color prediction + Martingale bet amount\n` +
+      `✅ *Enter Result* — Submit Wingo result (0–9)\n` +
+      `💰 *Set Bet* — Set your base bet amount\n` +
+      `📊 *Stats* — Win rates by level\n` +
+      `🕐 *Recent* — Last 10 predictions\n` +
+      `📈 *Analysis* — Pattern analysis\n\n` +
+      `*Martingale Bet Plan:*\n` +
+      `Level 1: Bet B → win = profit +B\n` +
+      `Level 2: Bet 2B → win = recover L1 loss + profit B\n` +
+      `Level 3: Bet 4B → win = recover all losses + profit B\n\n` +
       `*Color Rules:*\n` +
       `🔴 Red: 2, 4, 6, 8 | 🟢 Green: 1, 3, 7, 9\n` +
       `🟣 Violet: 0 (Red+Violet), 5 (Green+Violet)`,
@@ -184,25 +250,88 @@ bot.help((ctx) => {
   );
 });
 
+// ── Set Bet ─────────────────────────────────────────────────────────────────
+
+bot.hears("💰 Set Bet", async (ctx) => {
+  const settings = await getUserSettings(ctx.from.id);
+  ctx.reply(
+    `💰 *Set Your Base Bet*\n\n` +
+      `Current: *${settings.currency}${settings.baseBet}*\n\n` +
+      `Choose an amount (Martingale auto-calculates Level 2 & 3):\n` +
+      `_Level 1: Base | Level 2: 2× | Level 3: 4×_`,
+    { parse_mode: "Markdown", ...betAmountKeyboard(settings.currency) }
+  );
+});
+
+for (const amount of [10, 20, 50, 100, 200, 500, 1000]) {
+  bot.action(`bet_${amount}`, async (ctx) => {
+    const userId = ctx.from.id;
+    const username = ctx.from.username ?? ctx.from.first_name ?? "";
+    const settings = await getUserSettings(userId);
+    await saveUserSettings(userId, username, amount, settings.currency);
+    await ctx.answerCbQuery(`✅ Base bet set to ${settings.currency}${amount}`);
+    await ctx.editMessageText(
+      `✅ *Base Bet Set!*\n\n` +
+        `💰 *Base Bet:* ${settings.currency}${amount}\n\n` +
+        `*Your Martingale Plan:*\n` +
+        `1️⃣ Level 1: ${settings.currency}${amount}\n` +
+        `2️⃣ Level 2: ${settings.currency}${amount * 2} _(if L1 loses)_\n` +
+        `3️⃣ Level 3: ${settings.currency}${amount * 4} _(if L2 loses)_\n\n` +
+        `💡 _Max risk: ${settings.currency}${amount * 7} | Profit: ${settings.currency}${amount} at any level_\n\n` +
+        `_Now tap_ 🔮 *Predict* _to get your first prediction!_`,
+      { parse_mode: "Markdown" }
+    );
+  });
+}
+
+bot.command("setbet", async (ctx) => {
+  const parts = ctx.message.text.split(" ");
+  const amount = parseInt(parts[1] ?? "");
+  if (isNaN(amount) || amount < 1) {
+    return ctx.reply(
+      "Usage: /setbet <amount>\nExample: /setbet 100",
+      mainMenuKeyboard()
+    );
+  }
+  const userId = ctx.from.id;
+  const username = ctx.from.username ?? ctx.from.first_name ?? "";
+  const settings = await getUserSettings(userId);
+  await saveUserSettings(userId, username, amount, settings.currency);
+  ctx.reply(
+    `✅ Base bet set to *${settings.currency}${amount}*\n\n` +
+      `Plan: L1 = ${settings.currency}${amount} | L2 = ${settings.currency}${amount * 2} | L3 = ${settings.currency}${amount * 4}`,
+    { parse_mode: "Markdown", ...mainMenuKeyboard() }
+  );
+});
+
+// ── Predict ──────────────────────────────────────────────────────────────────
+
 bot.hears("🔮 Predict", async (ctx) => {
   const userId = ctx.from.id;
   const username = ctx.from.username ?? ctx.from.first_name ?? "User";
 
   try {
-    const { nextLevel, cycleId, cycleHistory } = await getUserState(userId);
-    const recentNumbers = await getRecentNumbers(40);
+    const [{ nextLevel, cycleId, cycleHistory }, recentNumbers, settings] =
+      await Promise.all([
+        getUserState(userId),
+        getRecentNumbers(40),
+        getUserSettings(userId),
+      ]);
+
     const recentResults = buildRecentResults(recentNumbers);
 
     let pred;
     if (nextLevel === 1) {
       pred = predictLevel1(recentResults);
     } else if (nextLevel === 2) {
-      // Pass the ACTUAL color that appeared when Level 1 lost (not the predicted color)
-      const level1ActualColor = cycleHistory.find((r) => r.level === 1)?.actualColor as WingoColor ?? "Green";
+      const level1ActualColor =
+        (cycleHistory.find((r) => r.level === 1)?.actualColor as WingoColor) ??
+        "Green";
       pred = predictLevel2(recentResults, level1ActualColor);
     } else {
-      // Pass the ACTUAL color that appeared when Level 2 lost
-      const level2ActualColor = cycleHistory.find((r) => r.level === 2)?.actualColor as WingoColor ?? "Red";
+      const level2ActualColor =
+        (cycleHistory.find((r) => r.level === 2)?.actualColor as WingoColor) ??
+        "Red";
       pred = predictLevel3(recentResults, level2ActualColor);
     }
 
@@ -215,7 +344,12 @@ bot.hears("🔮 Predict", async (ctx) => {
       predNumber: pred.number,
     });
 
-    const last5 = recentResults.slice(-5).map((r) => colorEmoji(r.mixedColors[0]!)).join(" ");
+    const last5 = recentResults
+      .slice(-5)
+      .map((r) => colorEmoji(r.mixedColors[0]!))
+      .join(" ");
+
+    const currentBet = martingale(settings.baseBet, nextLevel);
 
     const msg =
       `🎯 *${levelBadge(nextLevel)} Prediction*\n` +
@@ -226,7 +360,10 @@ bot.hears("🔮 Predict", async (ctx) => {
       `📈 *Confidence:* ${pred.confidence}\n` +
       `🕐 *Last 5:* ${last5 || "—"}\n` +
       levelWarning(nextLevel) +
-      `\n\n_After the round ends, tap_ ✅ *Enter Result*`;
+      `\n` +
+      martingaleBlock(settings.baseBet, settings.currency, nextLevel) +
+      `\n\n👉 *Bet NOW: ${settings.currency}${currentBet}* on ${colorEmoji(pred.color)} *${pred.color}*\n` +
+      `\n_After the round, tap_ ✅ *Enter Result*`;
 
     await ctx.reply(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
   } catch (err) {
@@ -235,11 +372,13 @@ bot.hears("🔮 Predict", async (ctx) => {
   }
 });
 
+// ── Enter Result ─────────────────────────────────────────────────────────────
+
 bot.hears("✅ Enter Result", (ctx) => {
-  ctx.reply(
-    "🎲 *What was the Wingo result?*\nTap the number (0–9):",
-    { parse_mode: "Markdown", ...numberKeyboard() }
-  );
+  ctx.reply("🎲 *What was the Wingo result?*\nTap the number (0–9):", {
+    parse_mode: "Markdown",
+    ...numberKeyboard(),
+  });
 });
 
 async function handleResult(
@@ -250,7 +389,6 @@ async function handleResult(
   const actualResult = getWingoResult(actualNum);
   await saveToCache(actualNum);
 
-  // Find the last pending prediction for this user
   const pending = await db
     .select()
     .from(predictionsTable)
@@ -263,9 +401,11 @@ async function handleResult(
     .orderBy(desc(predictionsTable.createdAt))
     .limit(1);
 
+  const settings = await getUserSettings(userId);
+
   if (pending.length === 0) {
     await replyFn(
-      `✅ *Result saved:* ${actualNum} — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
+      `✅ *Result saved:* ${actualNum} — ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}*\n\n` +
         `_No pending prediction. Tap_ 🔮 *Predict* _first!_`,
       { parse_mode: "Markdown", ...mainMenuKeyboard() }
     );
@@ -287,33 +427,43 @@ async function handleResult(
     })
     .where(eq(predictionsTable.id, pred.id));
 
-  // Determine next level
-  let nextMsg = "";
-  if (won) {
-    nextMsg = `\n🔄 *Next:* Reset to 🔹 Level 1 — tap 🔮 *Predict*`;
-  } else if (pred.level < 3) {
-    nextMsg = `\n🔄 *Next:* Move to ${levelBadge(pred.level + 1)} — tap 🔮 *Predict*`;
-  } else {
-    nextMsg = `\n🔄 *Next:* Cycle reset to Level 1 — tap 🔮 *Predict*`;
-  }
-
+  const thisBet = martingale(settings.baseBet, pred.level);
   const banner = won ? "🏆 *WIN!*" : "❌ *LOSS*";
   const colorCheck = won
     ? `✅ *${pred.predColor}* was correct!`
-    : `❌ *${pred.predColor}* was wrong. Result: *${actualResult.color}*`;
+    : `❌ *${pred.predColor}* was wrong. Result: ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}*`;
 
   let msg =
     `${banner} — ${levelBadge(pred.level)}\n` +
     `━━━━━━━━━━━━━━━━━━\n\n` +
-    `🎲 *Result:* \`${actualNum}\` ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}* | ${sizeEmoji(actualResult.size as "Big" | "Small")}\n\n` +
+    `🎲 *Result:* \`${actualNum}\` ${colorEmoji(actualResult.color as WingoColor)} *${actualResult.color}*\n` +
     `🎯 *Prediction:* ${colorEmoji(pred.predColor as WingoColor)} *${pred.predColor}* #${pred.predNumber}\n` +
     `${colorCheck}\n`;
 
   if (won && exactNum) {
-    msg += `🎯 *EXACT NUMBER HIT! Maximum win!*\n`;
+    msg += `🎯 *EXACT NUMBER HIT! Maximum payout!*\n`;
   }
 
-  msg += nextMsg;
+  if (won) {
+    const profit = settings.baseBet;
+    msg +=
+      `\n💰 *Bet:* ${settings.currency}${thisBet} → 💵 *Profit: +${settings.currency}${profit}*\n` +
+      `🔄 *Cycle complete! Reset to Level 1*\n` +
+      `\n_Tap_ 🔮 *Predict* _for next round_`;
+  } else {
+    if (pred.level < 3) {
+      const nextBet = martingale(settings.baseBet, pred.level + 1);
+      msg +=
+        `\n💰 *Bet:* ${settings.currency}${thisBet} → ❌ *Lost*\n` +
+        `⬆️ *Move to ${levelBadge(pred.level + 1)} — Bet: ${settings.currency}${nextBet}*\n` +
+        `\n_Tap_ 🔮 *Predict* _for Level ${pred.level + 1}_`;
+    } else {
+      msg +=
+        `\n💰 *Bet:* ${settings.currency}${thisBet} → ❌ *Lost*\n` +
+        `🔄 *All 3 levels used — resetting to Level 1*\n` +
+        `\n_Tap_ 🔮 *Predict* _for next cycle_`;
+    }
+  }
 
   await replyFn(msg, { parse_mode: "Markdown", ...mainMenuKeyboard() });
 }
@@ -321,27 +471,34 @@ async function handleResult(
 for (let i = 0; i <= 9; i++) {
   bot.action(`num_${i}`, async (ctx) => {
     await ctx.answerCbQuery(`Result: ${i}`);
-    await ctx.editMessageText(`✅ Result entered: *${i}*`, { parse_mode: "Markdown" });
+    await ctx.editMessageText(`✅ Result entered: *${i}*`, {
+      parse_mode: "Markdown",
+    });
     await handleResult(ctx.from.id, i, (msg, extra) => ctx.reply(msg, extra));
   });
 }
 
+// ── Stats ────────────────────────────────────────────────────────────────────
+
 bot.hears("📊 Stats", async (ctx) => {
   const userId = ctx.from.id;
   try {
-    const rows = await db
-      .select()
-      .from(predictionsTable)
-      .where(
-        and(
-          eq(predictionsTable.telegramUserId, userId),
-          sql`${predictionsTable.won} IS NOT NULL`
-        )
-      );
+    const [rows, settings] = await Promise.all([
+      db
+        .select()
+        .from(predictionsTable)
+        .where(
+          and(
+            eq(predictionsTable.telegramUserId, userId),
+            sql`${predictionsTable.won} IS NOT NULL`
+          )
+        ),
+      getUserSettings(userId),
+    ]);
 
     if (rows.length === 0) {
       return ctx.reply(
-        "📊 No completed predictions yet.\nTap 🔮 *Predict* then ✅ *Enter Result* to start tracking!",
+        "📊 No completed predictions yet.\nTap 💰 *Set Bet* then 🔮 *Predict* to start!",
         { parse_mode: "Markdown", ...mainMenuKeyboard() }
       );
     }
@@ -349,7 +506,8 @@ bot.hears("📊 Stats", async (ctx) => {
     const total = rows.length;
     const wins = rows.filter((r) => r.won).length;
     const losses = total - wins;
-    const pct = (n: number) => ((n / total) * 100).toFixed(1);
+    const pct = (n: number, d: number) =>
+      d === 0 ? "0.0" : ((n / d) * 100).toFixed(1);
 
     const lvl1 = rows.filter((r) => r.level === 1);
     const lvl2 = rows.filter((r) => r.level === 2);
@@ -358,7 +516,7 @@ bot.hears("📊 Stats", async (ctx) => {
     const lvl2Wins = lvl2.filter((r) => r.won).length;
     const lvl3Wins = lvl3.filter((r) => r.won).length;
 
-    // Streak
+    // Streak calculation
     const sorted = [...rows].sort(
       (a, b) =>
         new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
@@ -377,19 +535,31 @@ bot.hears("📊 Stats", async (ctx) => {
       }
     }
 
-    const last10 = rows.slice(-10).map((r) => (r.won ? "✅" : "❌")).join("");
+    // P&L estimate using Martingale
+    let pnl = 0;
+    for (const r of rows) {
+      const bet = martingale(settings.baseBet, r.level);
+      pnl += r.won ? settings.baseBet : -bet;
+    }
+
+    const last10 = rows
+      .slice(-10)
+      .map((r) => (r.won ? "✅" : "❌"))
+      .join("");
 
     await ctx.reply(
       `📊 *Your Stats*\n` +
         `━━━━━━━━━━━━━━━━━━\n\n` +
         `📋 Total: *${total}*  ✅ Win: *${wins}*  ❌ Loss: *${losses}*\n` +
-        `🏆 Overall Win Rate: *${pct(wins)}%*\n\n` +
+        `🏆 Overall Win Rate: *${pct(wins, total)}%*\n\n` +
         `*Per Level:*\n` +
-        `1️⃣ Level 1: ${lvl1Wins}/${lvl1.length} wins (${lvl1.length > 0 ? ((lvl1Wins / lvl1.length) * 100).toFixed(1) : 0}%)\n` +
-        `2️⃣ Level 2: ${lvl2Wins}/${lvl2.length} wins (${lvl2.length > 0 ? ((lvl2Wins / lvl2.length) * 100).toFixed(1) : 0}%)\n` +
-        `3️⃣ Level 3: ${lvl3Wins}/${lvl3.length} wins (${lvl3.length > 0 ? ((lvl3Wins / lvl3.length) * 100).toFixed(1) : 0}%)\n\n` +
+        `1️⃣ Level 1: ${lvl1Wins}/${lvl1.length} (${pct(lvl1Wins, lvl1.length)}%)\n` +
+        `2️⃣ Level 2: ${lvl2Wins}/${lvl2.length} (${pct(lvl2Wins, lvl2.length)}%)\n` +
+        `3️⃣ Level 3: ${lvl3Wins}/${lvl3.length} (${pct(lvl3Wins, lvl3.length)}%)\n\n` +
         `🔥 Best Win Streak: *${maxStreak}*\n` +
-        `📈 Last 10: ${last10}`,
+        `📈 Last 10: ${last10}\n\n` +
+        `💰 *Est. P&L* (base ${settings.currency}${settings.baseBet}): ` +
+        `*${pnl >= 0 ? "+" : ""}${settings.currency}${pnl}*`,
       { parse_mode: "Markdown", ...mainMenuKeyboard() }
     );
   } catch (err) {
@@ -398,15 +568,20 @@ bot.hears("📊 Stats", async (ctx) => {
   }
 });
 
+// ── Recent ───────────────────────────────────────────────────────────────────
+
 bot.hears("🕐 Recent", async (ctx) => {
   const userId = ctx.from.id;
   try {
-    const rows = await db
-      .select()
-      .from(predictionsTable)
-      .where(eq(predictionsTable.telegramUserId, userId))
-      .orderBy(desc(predictionsTable.createdAt))
-      .limit(10);
+    const [rows, settings] = await Promise.all([
+      db
+        .select()
+        .from(predictionsTable)
+        .where(eq(predictionsTable.telegramUserId, userId))
+        .orderBy(desc(predictionsTable.createdAt))
+        .limit(10),
+      getUserSettings(userId),
+    ]);
 
     if (rows.length === 0) {
       return ctx.reply(
@@ -420,13 +595,13 @@ bot.hears("🕐 Recent", async (ctx) => {
     for (const r of rows) {
       const hasResult = r.won !== null;
       const status = !hasResult ? "⏳" : r.won ? "✅ WIN" : "❌ LOSS";
-      const lvlLabel = levelBadge(r.level);
+      const bet = martingale(settings.baseBet, r.level);
 
-      msg += `${lvlLabel} — ${status}\n`;
-      msg += `  🎨 ${colorEmoji(r.predColor as WingoColor)} *${r.predColor}* #${r.predNumber}`;
+      msg += `${levelBadge(r.level)} — ${status}\n`;
+      msg += `  ${colorEmoji(r.predColor as WingoColor)} *${r.predColor}* #${r.predNumber} | Bet: ${settings.currency}${bet}`;
 
       if (hasResult) {
-        msg += ` → 🎲 ${r.actualNumber} ${colorEmoji(r.actualColor as WingoColor)}${r.actualColor}`;
+        msg += ` → 🎲 ${r.actualNumber} ${colorEmoji(r.actualColor as WingoColor)}`;
       }
       msg += "\n\n";
     }
@@ -437,6 +612,8 @@ bot.hears("🕐 Recent", async (ctx) => {
     ctx.reply("❌ Error fetching recent predictions.");
   }
 });
+
+// ── Analysis ─────────────────────────────────────────────────────────────────
 
 bot.hears("📈 Analysis", async (ctx) => {
   try {
