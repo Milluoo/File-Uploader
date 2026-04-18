@@ -3,6 +3,7 @@ import {
   WingoResult,
   getWingoResult,
   getBestNumberForColor,
+  getColorFrequency,
 } from "./wingo.js";
 
 export interface LevelPrediction {
@@ -15,18 +16,7 @@ export interface ThreeLevelPrediction {
   level2: LevelPrediction;
   level3: LevelPrediction;
   confidence: string;
-}
-
-function getColorFrequency(
-  results: WingoResult[]
-): Record<WingoColor, number> {
-  const freq: Record<WingoColor, number> = { Red: 0, Green: 0, Violet: 0 };
-  for (const r of results) {
-    for (const c of r.mixedColors) {
-      freq[c]++;
-    }
-  }
-  return freq;
+  strategyUsed: string;
 }
 
 function getCurrentStreak(results: WingoResult[]): {
@@ -47,49 +37,60 @@ function getCurrentStreak(results: WingoResult[]): {
   return { color: streakColor, length };
 }
 
-function antiStreakColor(streakColor: WingoColor): WingoColor {
-  if (streakColor === "Red") return "Green";
-  if (streakColor === "Green") return "Red";
-  return "Red";
+function antiColor(c: WingoColor): WingoColor {
+  return c === "Red" ? "Green" : "Red";
 }
 
-function getMomentumColor(freq: Record<WingoColor, number>): WingoColor {
+function getMostFreqColor(
+  freq: Record<WingoColor, number>,
+  exclude?: WingoColor
+): WingoColor {
   let best: WingoColor = "Red";
   let bestCount = -1;
-  for (const [color, count] of Object.entries(freq) as [WingoColor, number][]) {
-    if (color === "Violet") continue;
-    if (count > bestCount) {
-      bestCount = count;
+  for (const [color, cnt] of Object.entries(freq) as [WingoColor, number][]) {
+    if (color === "Violet" || color === exclude) continue;
+    if (cnt > bestCount) {
+      bestCount = cnt;
       best = color;
     }
   }
   return best;
 }
 
-function getLeastFreqColor(freq: Record<WingoColor, number>): WingoColor {
-  let leastColor: WingoColor = "Red";
+function getLeastFreqColor(
+  freq: Record<WingoColor, number>,
+  exclude?: WingoColor
+): WingoColor {
+  let least: WingoColor = "Green";
   let leastCount = Infinity;
-  for (const [color, count] of Object.entries(freq) as [WingoColor, number][]) {
-    if (color === "Violet") continue;
-    if (count < leastCount) {
-      leastCount = count;
-      leastColor = color;
+  for (const [color, cnt] of Object.entries(freq) as [WingoColor, number][]) {
+    if (color === "Violet" || color === exclude) continue;
+    if (cnt < leastCount) {
+      leastCount = cnt;
+      least = color;
     }
   }
-  return leastColor;
+  return least;
 }
 
-function getPatternColor(results: WingoResult[]): WingoColor {
-  if (results.length < 4) return "Green";
-  const last4 = results.slice(-4).map((r) => r.mixedColors[0]!);
-  if (last4[0] === last4[2] && last4[1] === last4[3]) {
-    return last4[2] === "Red" ? "Green" : "Red";
+function detectAlternatingPattern(results: WingoResult[]): boolean {
+  if (results.length < 6) return false;
+  const last6 = results.slice(-6).map((r) => r.mixedColors[0]!);
+  for (let i = 0; i < 5; i++) {
+    if (last6[i] === last6[i + 1]) return false;
   }
-  const streak = getCurrentStreak(results);
-  if (streak && streak.length >= 3) {
-    return antiStreakColor(streak.color);
-  }
-  return getMomentumColor(getColorFrequency(results));
+  return true;
+}
+
+function getHotColdStrategy(
+  results: WingoResult[],
+  windowSize = 10
+): { hot: WingoColor; cold: WingoColor } {
+  const recent = results.slice(-windowSize);
+  const freq = getColorFrequency(recent);
+  const hot = getMostFreqColor(freq);
+  const cold = getLeastFreqColor(freq, hot);
+  return { hot, cold };
 }
 
 export function generatePrediction(
@@ -101,46 +102,56 @@ export function generatePrediction(
   let level2Color: WingoColor;
   let level3Color: WingoColor;
   let confidence: string;
+  let strategyUsed: string;
 
-  if (recentResults.length === 0) {
+  if (recentResults.length < 3) {
     level1Color = "Green";
     level2Color = "Red";
-    level3Color = "Green";
-    confidence = "Low (no history)";
+    level3Color = "Violet";
+    confidence = "Low";
+    strategyUsed = "No history — default spread";
   } else {
     const freq = getColorFrequency(recentResults);
     const streak = getCurrentStreak(recentResults);
+    const alternating = detectAlternatingPattern(recentResults);
+    const { hot, cold } = getHotColdStrategy(recentResults, 10);
+    const last = recentResults[recentResults.length - 1]!.mixedColors[0]!;
 
-    if (streak && streak.length >= 3) {
-      level1Color = antiStreakColor(streak.color);
-      level2Color = streak.length >= 5 ? streak.color : antiStreakColor(streak.color);
-      level3Color = getPatternColor(recentResults);
-      confidence = `High (streak of ${streak.length} ${streak.color})`;
+    if (streak && streak.length >= 4) {
+      level1Color = antiColor(streak.color);
+      level2Color = streak.color;
+      level3Color = "Violet";
+      confidence = "High";
+      strategyUsed = `Anti-streak (${streak.length}x ${streak.color})`;
+    } else if (alternating) {
+      level1Color = antiColor(last);
+      level2Color = last;
+      level3Color = "Violet";
+      confidence = "High";
+      strategyUsed = "Alternating pattern detected";
+    } else if (streak && streak.length === 3) {
+      level1Color = antiColor(streak.color);
+      level2Color = getLeastFreqColor(freq);
+      level3Color = "Violet";
+      confidence = "Medium-High";
+      strategyUsed = `Streak-break (3x ${streak.color})`;
     } else if (streak && streak.length === 2) {
-      level1Color = antiStreakColor(streak.color);
-      level2Color = getLeastFreqColor(freq);
-      level3Color = getPatternColor(recentResults);
-      confidence = "Medium (streak of 2)";
+      level1Color = cold;
+      level2Color = antiColor(streak.color);
+      level3Color = "Violet";
+      confidence = "Medium";
+      strategyUsed = `Hot-cold + streak (2x ${streak.color})`;
     } else {
-      level1Color = getMomentumColor(freq);
-      level2Color = getLeastFreqColor(freq);
-      level3Color = getPatternColor(recentResults);
-      confidence = "Medium (frequency-based)";
+      level1Color = cold;
+      level2Color = hot === cold ? antiColor(cold) : hot;
+      level3Color = "Violet";
+      confidence = "Medium";
+      strategyUsed = "Hot-cold frequency analysis";
     }
   }
 
-  const allColors = [level1Color, level2Color, level3Color];
-  if (allColors[0] === allColors[1]) {
-    level2Color = level1Color === "Red" ? "Green" : "Red";
-  }
-  if (allColors[2] === allColors[0] || allColors[2] === allColors[1]) {
-    level3Color = ([
-      "Red",
-      "Green",
-      "Violet",
-    ] as WingoColor[]).find(
-      (c) => c !== level1Color && c !== level2Color
-    ) ?? "Violet";
+  if (level1Color === level2Color) {
+    level2Color = antiColor(level1Color);
   }
 
   return {
@@ -157,11 +168,10 @@ export function generatePrediction(
       number: getBestNumberForColor(level3Color, recentNumbers),
     },
     confidence,
+    strategyUsed,
   };
 }
 
-export function buildRecentResults(
-  cachedNumbers: number[]
-): WingoResult[] {
+export function buildRecentResults(cachedNumbers: number[]): WingoResult[] {
   return cachedNumbers.map((n) => getWingoResult(n));
 }

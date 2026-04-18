@@ -31,6 +31,18 @@ export function getWingoResult(num: number): WingoResult {
   return { number: num, color, size, mixedColors };
 }
 
+export function getColorFrequency(
+  results: WingoResult[]
+): Record<WingoColor, number> {
+  const freq: Record<WingoColor, number> = { Red: 0, Green: 0, Violet: 0 };
+  for (const r of results) {
+    for (const c of r.mixedColors) {
+      freq[c]++;
+    }
+  }
+  return freq;
+}
+
 export function colorEmoji(color: WingoColor): string {
   switch (color) {
     case "Red":
@@ -51,18 +63,6 @@ export function checkColorWin(
   actual: WingoResult
 ): boolean {
   return actual.mixedColors.includes(predicted);
-}
-
-export function getRedNumbers(): number[] {
-  return [2, 4, 6, 8];
-}
-
-export function getGreenNumbers(): number[] {
-  return [1, 3, 7, 9];
-}
-
-export function getVioletNumbers(): number[] {
-  return [0, 5];
 }
 
 export function getNumbersForColor(color: WingoColor): number[] {
